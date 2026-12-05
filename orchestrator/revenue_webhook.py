@@ -114,8 +114,12 @@ class Orders:
         stamp = _now()
         with self.connect() as db:
             with db:
-                existing = db.execute("SELECT event_id FROM verified_checkout_events WHERE event_id=?", (event_id,)).fetchone()
+                # Reserve the SQLite writer before reading event/order state.
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT payload_sha256 FROM verified_checkout_events WHERE event_id=?", (event_id,)).fetchone()
                 if existing:
+                    if not hmac.compare_digest(existing["payload_sha256"], digest):
+                        raise HTTPException(409, "conflicting Stripe event replay")
                     return {"tracked": True, "duplicate": True, "session_id": session_id}
                 previous = db.execute("SELECT state FROM verified_checkout_orders WHERE session_id=?", (session_id,)).fetchone()
                 if previous and previous["state"] == "paid_intake_pending":
@@ -129,14 +133,18 @@ class Orders:
                 # before checkout. Ignore forged, test or unknown references.
                 reference = session.get("client_reference_id")
                 if state == "paid_intake_pending" and isinstance(reference, str) and LEAD_PATTERN.fullmatch(reference):
-                    try:
+                    # A standalone checkout can precede acquisition initialization.
+                    # Partial schema or storage errors must roll back the receipt.
+                    tables = {row["name"] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?)",
+                        ("acquisition_leads", "acquisition_attribution"))}
+                    if tables and tables != {"acquisition_leads", "acquisition_attribution"}:
+                        raise sqlite3.OperationalError("incomplete acquisition schema")
+                    if tables:
                         found = db.execute("SELECT id FROM acquisition_leads WHERE id=?", (reference,)).fetchone()
                         if found:
                             db.execute("INSERT OR IGNORE INTO acquisition_attribution(session_id,lead_id,attached_at) VALUES(?,?,?)",
                                        (session_id, reference, acquisition_now()))
-                    except sqlite3.OperationalError:
-                        # Checkout without any acquisition form remains valid.
-                        pass
         return {"tracked": True, "duplicate": False, "session_id": session_id, "state": state}
 
     def list(self, limit=50):
