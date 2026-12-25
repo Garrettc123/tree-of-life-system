@@ -17,6 +17,7 @@
 const path = require('path');
 const EventEmitter = require('events');
 const { createHealthServer } = require('./health-server');
+const { createDirectiveHttp } = require('./directive-http');
 
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
@@ -97,7 +98,10 @@ class StartupSequence extends EventEmitter {
       throw new Error('PORT/HEALTH_PORT must be an integer from 0 to 65535');
     }
 
-    this.healthServer = createHealthServer(() => this.getStatusSnapshot());
+    this.healthServer = createHealthServer(() => this.getStatusSnapshot(), createDirectiveHttp(async (task) => {
+      if (this.status !== 'ready' || !this.handles.rewooExecutor) throw new Error('runtime_not_ready');
+      return this.handles.rewooExecutor.execute(task, { actorId: 'signed-dispatcher', runKey: task.taskId });
+    }));
     await new Promise((resolve, reject) => {
       const onError = (error) => reject(error);
       this.healthServer.once('error', onError);

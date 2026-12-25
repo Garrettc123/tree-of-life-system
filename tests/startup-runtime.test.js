@@ -18,7 +18,7 @@ describe('real worker startup and shutdown', () => {
   let saved;
   let runtime;
   const keys = ['PORT', 'HEALTH_HOST', 'GRPC_HOST', 'GRPC_PORT', 'GRPC_ALLOW_INSECURE_REMOTE',
-    'KAFKA_REQUIRED', 'KAFKA_BROKERS', 'RHNS_DURABLE_STORE_ENABLED'];
+    'KAFKA_REQUIRED', 'KAFKA_BROKERS', 'RHNS_DURABLE_STORE_ENABLED', 'GARCAR_WORKER_DISPATCH_SECRET'];
 
   beforeEach(() => {
     saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
@@ -26,6 +26,7 @@ describe('real worker startup and shutdown', () => {
     process.env.PORT = '0';
     process.env.GRPC_PORT = '0';
     process.env.HEALTH_HOST = '127.0.0.1';
+    process.env.GARCAR_WORKER_DISPATCH_SECRET = 'startup-signed-worker-secret-at-least-32-bytes';
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
     runtime = new StartupSequence();
@@ -67,6 +68,13 @@ describe('real worker startup and shutdown', () => {
     }, { deadline: Date.now() + 2000 }, (error, reply) => error ? reject(error) : resolve(reply)));
     expect(JSON.parse(plan.result.toString()).readOnly).toBe(true);
 
+    const directiveBody = JSON.stringify({ directive_id: 'integration-worker-123', action: 'agent_inventory', issued_at: Math.floor(Date.now()/1000) });
+    const signature = 'sha256=' + require('crypto').createHmac('sha256', process.env.GARCAR_WORKER_DISPATCH_SECRET).update(directiveBody).digest('hex');
+    const reply = await fetch(url + '/directives', { method: 'POST', headers: { 'content-type': 'application/json', 'x-dispatch-sig': signature }, body: directiveBody });
+    expect(reply.status).toBe(200);
+    const taskReceipt = await reply.json();
+    expect(taskReceipt.status).toBe('completed');
+    expect(taskReceipt.result.stages.synthesis.result.observations[0].agents.map(a => a.id)).toEqual(['planning-agent', 'execution-agent', 'reflexion-agent']);
     const observation = await result.rewooExecutor.execute({ action: 'runtime_health_check' });
     expect(observation.success).toBe(true);
     expect(observation.stages.synthesis.result.observations[0].status.agents.operational).toBe(3);
